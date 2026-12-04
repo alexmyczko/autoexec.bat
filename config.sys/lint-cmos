@@ -6,5 +6,5 @@ echo Dump of /proc/driver/rtc
 cat /proc/driver/rtc
 echo Dump of /proc/driver/nvram
 cat /proc/driver/nvram
-echo Dump of /dev/nram
+echo Dump of /dev/nvram
 xxd -g1 /dev/nvram
