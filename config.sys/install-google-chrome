@@ -3,5 +3,5 @@ repo_add_once="false"
 repo_reenable_on_distupgrade="false"
 EOF
 a=$(dpkg --print-architecture)
-wget https://dl.google.com/linux/direct/google-chrome-stable_current_$(a).deb
+wget -N https://dl.google.com/linux/direct/google-chrome-stable_current_${a}.deb
 apt install ./google-chrome-stable_current_$(a).deb
