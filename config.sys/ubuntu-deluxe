@@ -2,7 +2,10 @@
 # better known as debian.
 
 # alternative would be
-#https://wiki.debian.org/DebianTakeover
+# https://wiki.debian.org/DebianTakeover
+
+# this has already been done - successfully and in production - to one (1) Ubuntu 24.04 running Plesk web hosting panel, migrating to Debian 13, with approx. 6 hours of downtime:
+# https://rephlex.de/blog/2026/10/28/ubuntu-deluxe-plesk-migration-ubuntu-24-04-debian-13/
 
 # we assume you already got rid of:
 # - snap, https://github.com/alexmyczko/autoexec.bat/blob/master/config.sys/ubuntu-remove-snap-firefox
