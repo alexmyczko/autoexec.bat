@@ -36,6 +36,17 @@ auth=$(ps -ef |grep X | grep auth |sed s,.*-auth.,, | awk '{print $1}')
 timeout 5 env XAUTHORITY=$auth DISPLAY=:0 xrandr |grep \ connected| sed s/$/\<br\>/g
 ```
 
+## Security
+
+```
+# number of packages affected
+debsecan |awk '{print $2}' |sort -u |wc -l
+# number of CVE entries
+debsecan |awk '{print $1}'|sort -uV
+# detailed format output
+debsecan --format detail > debsecan.txt
+```
+
 ## Programming Languages
 
 http://www.rosettacode.org/wiki/Category:Programming_Languages
