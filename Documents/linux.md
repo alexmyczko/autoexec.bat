@@ -36,6 +36,12 @@ auth=$(ps -ef |grep X | grep auth |sed s,.*-auth.,, | awk '{print $1}')
 timeout 5 env XAUTHORITY=$auth DISPLAY=:0 xrandr |grep \ connected| sed s/$/\<br\>/g
 ```
 
+## Locale settings
+
+```
+localectl set-locale LANG=en_US.UTF-8
+```
+
 ## Security
 
 ```
