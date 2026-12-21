@@ -47,6 +47,17 @@ debsecan |awk '{print $1}'|sort -uV
 debsecan --format detail > debsecan.txt
 ```
 
+### Keyboard
+
+```
+# kbdinfo gkbled
+scrolllock:off numlock:off capslock:off
+# kbdinfo getmode 
+graphics
+# kbdinfo gkbmeta
+escprefix
+```
+
 ## Programming Languages
 
 http://www.rosettacode.org/wiki/Category:Programming_Languages
