@@ -206,6 +206,13 @@ autoconf
 
 `autoconf -vif`
 
+## dettato
+
+```
+for r in dettato dettato-evidence dettato-grouper dettato-drums; do for f in config.json model.safetensors; do curl -kL --create-dirs -o ~/dettato-weights/$r/$f https://huggingface.co/kobimusic/$r/resolve/main/$f; done; done
+export DETTATO_WEIGHTS=~/dettato-weights
+```
+
 ## systemd
 
 ```
