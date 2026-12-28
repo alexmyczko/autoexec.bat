@@ -25,6 +25,24 @@ deb http://deb.debian.org/debian-ports experimental main
 deb-src http://ftp.ch.debian.org/debian experimental main contrib non-free
 ```
 
+## Check Debian upload
+
+```
+lftp -e 'ls pub/UploadQueue/*.dsc;exit' ftp.upload.debian.org
+```
+
+## Screenshot in Hyprland
+
+```
+hyprshot -m window --clipboard-only
+```
+
+## Desaturate camera
+
+```
+v4l2-ctl -c saturation=0
+```
+
 ## Special function files
 
 https://github.com/xen0vas/UserManager/issues/8#issuecomment-622936119
