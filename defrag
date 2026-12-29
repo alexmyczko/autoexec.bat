@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""defrag - a retro DOS-defrag lookalike that works as a timed progress bar.
+
+Usage:  defrag SECONDS [-m MESSAGE] [-s SEED]
+"""
+import argparse
+import os
+import random
+import sys
+import termios
+import time
+
+CSI = "\x1b["
+# 16-colour palette, DOS style
+A_BG = CSI + "0;97;44m"        # bright white on blue
+A_USED = CSI + "0;34;107m"     # blue dot on white block
+A_FREE = CSI + "0;37;44m"      # grey shade on blue
+A_MARK = CSI + "0;1;97;44m"    # B / X markers
+A_RW = CSI + "0;1;93;44m"      # r / W activity
+A_MENU = CSI + "0;30;47m"
+A_MENU_SEL = CSI + "0;97;40m"
+A_BAR = CSI + "0;31;47m"       # bottom status line: red on grey
+A_BAR_DIV = CSI + "0;30;47m"
+A_PB_FULL = CSI + "0;97;44m"
+A_PB_EMPTY = CSI + "0;37;44m"
+
+CELL = {
+    "U": ("·", A_USED),
+    ".": ("░", A_FREE),
+    "B": ("B", A_MARK),
+    "X": ("X", A_MARK),
+    "r": ("r", A_RW),
+    "W": ("W", A_RW),
+}
+
+DISK_CLUSTERS = 65518  # a nice FAT16-ish number
+MIN_W, MIN_H = 64, 16
+
+
+def build_disk(seed, n):
+    """Generate a fragmented disk of n blocks and the moves to compact it."""
+    rng = random.Random(seed)
+    cells = []
+    while len(cells) < n:
+        pos = len(cells) / n
+        p_used = max(0.1, 0.92 - 0.8 * pos)
+        if rng.random() < p_used:
+            cells += ["U"] * rng.randint(1, 14)
+        else:
+            cells += ["."] * rng.randint(1, 4 + int(12 * pos))
+    cells = cells[:n]
+    cells[0] = "X"
+    for _ in range(max(1, n // 300)):
+        cells[rng.randrange(1, n)] = "X"
+    for _ in range(max(1, n // 500)):
+        cells[rng.randrange(1, n)] = "B"
+
+    # two-pointer compaction: pull used blocks from the end into front holes
+    work = cells[:]
+    mov = [k for k, c in enumerate(work) if c in "U."]
+    ops, i, j = [], 0, len(mov) - 1
+    while True:
+        while i < j and work[mov[i]] == "U":
+            i += 1
+        while j > i and work[mov[j]] == ".":
+            j -= 1
+        if i >= j:
+            break
+        ops.append((mov[j], mov[i]))
+        work[mov[i]], work[mov[j]] = "U", "."
+        i += 1
+        j -= 1
+    return cells, ops
+
+
+def disk_state(cells, ops, p):
+    """Return (cells, current_dst, phase) at progress p in [0, 1]."""
+    cur = cells[:]
+    if not ops:
+        return cur, len(cells) - 1, None
+    k = p * len(ops)
+    done = min(int(k), len(ops))
+    for src, dst in ops[:done]:
+        cur[dst], cur[src] = "U", "."
+    if done >= len(ops):
+        return cur, len(cells) - 1, None
+    src, dst = ops[done]
+    if k - done < 0.5:
+        cur[src] = "r"
+        return cur, dst, "Reading"
+    cur[src], cur[dst] = ".", "W"
+    return cur, dst, "Writing"
+
+
+class Screen:
+    def __init__(self, w, h):
+        self.w, self.h = w, h
+        self.buf = [[(" ", A_BG)] * w for _ in range(h)]
+
+    def put(self, r, c, text, attr):
+        if not 0 <= r < self.h:
+            return
+        row = self.buf[r]
+        for ch in text:
+            if 0 <= c < self.w:
+                row[c] = (ch, attr)
+            c += 1
+
+    def fill(self, r, attr, ch=" "):
+        self.put(r, 0, ch * self.w, attr)
+
+    def box(self, r, c, w, h, title):
+        self.put(r, c, "┌" + "─" * (w - 2) + "┐", A_BG)
+        for y in range(1, h - 1):
+            self.put(r + y, c, "│", A_BG)
+            self.put(r + y, c + w - 1, "│", A_BG)
+        self.put(r + h - 1, c, "└" + "─" * (w - 2) + "┘", A_BG)
+        t = f" {title} "
+        self.put(r, c + (w - len(t)) // 2, t, A_BG)
+
+    def render(self):
+        out = []
+        for y, row in enumerate(self.buf):
+            out.append(f"{CSI}{y + 1};1H")
+            last = None
+            for ch, attr in row:
+                if attr != last:
+                    out.append(attr)
+                    last = attr
+                out.append(ch)
+        return "".join(out)
+
+
+def fmt_time(s):
+    s = int(s)
+    return f"{s // 3600:02d}:{s % 3600 // 60:02d}:{s % 60:02d}"
+
+
+class Defrag:
+    def __init__(self, seed):
+        self.seed = seed
+        self.size = None
+
+    def layout(self, w, h):
+        self.size = (w, h)
+        self.gx, self.gy = 2, 2
+        self.gw, self.gh = w - 4, h - 10
+        self.cells, self.ops = build_disk(self.seed, self.gw * self.gh)
+        self.cpb = max(1, round(DISK_CLUSTERS / len(self.cells)))
+
+    def draw(self, w, h, p, elapsed, message):
+        if self.size != (w, h):
+            self.layout(w, h)
+        s = Screen(w, h)
+        if w < MIN_W or h < MIN_H:
+            s.put(h // 2, 1, f"Terminal too small ({MIN_W}x{MIN_H} min) {int(p * 100)}%", A_BG)
+            return s.render()
+
+        # menu bar
+        s.fill(0, A_MENU)
+        s.put(0, 2, " Optimize ", A_MENU_SEL)
+        s.put(0, w - 9, "F1=Help", A_MENU)
+
+        # cluster map
+        cur, dst, phase = disk_state(self.cells, self.ops, p)
+        for i, c in enumerate(cur):
+            ch, attr = CELL[c]
+            s.put(self.gy + i // self.gw, self.gx + i % self.gw, ch, attr)
+
+        # status box
+        by = h - 7
+        sw = (w - 4) * 53 // 100
+        s.box(by, 2, sw, 6, "Status")
+        iw = sw - 4
+        pct = f"{int(p * 100)}%"
+        cluster = DISK_CLUSTERS if p >= 1 else min(DISK_CLUSTERS, dst * self.cpb + 2)
+        s.put(by + 1, 4, f"Cluster {cluster}", A_BG)
+        s.put(by + 1, 4 + iw - len(pct), pct, A_BG)
+        filled = int(round(p * iw))
+        s.put(by + 2, 4, "█" * filled, A_PB_FULL)
+        s.put(by + 2, 4 + filled, "░" * (iw - filled), A_PB_EMPTY)
+        et = f"Elapsed Time: {fmt_time(elapsed)}"
+        s.put(by + 3, 4 + (iw - len(et)) // 2, et, A_BG)
+        fo = "Full Optimization"
+        s.put(by + 4, 4 + (iw - len(fo)) // 2, fo, A_BG)
+
+        # legend box
+        lx = 2 + sw + 2
+        lw = w - 2 - lx
+        s.box(by, lx, lw, 6, "Legend")
+        c1, c2 = lx + 2, lx + 2 + (lw - 4) // 2 + 1
+        rows = [
+            (("U", " - Used"), (".", " - Unused")),
+            (("r", " - Reading"), ("W", " - Writing")),
+            (("B", " - Bad"), ("X", " - Unmovable")),
+        ]
+        for y, pair in enumerate(rows):
+            for col, (key, label) in zip((c1, c2), pair):
+                ch, attr = CELL[key]
+                s.put(by + 1 + y, col, ch, attr)
+                s.put(by + 1 + y, col + 1, label, A_BG)
+        info = f"Drive C: 1 block = {self.cpb} clusters"
+        s.put(by + 4, c1, info[: lw - 4], A_BG)
+
+        # bottom status line
+        s.fill(h - 1, A_BAR)
+        right = "Defrag"
+        if message:
+            left = message
+        elif p >= 1:
+            left = "Finished condensing"
+        else:
+            left = f"{phase or 'Optimizing'}...  {int(p * 100)}%"
+        s.put(h - 1, 1, left[: w - len(right) - 5], A_BAR)
+        s.put(h - 1, w - len(right) - 3, "│", A_BAR_DIV)
+        s.put(h - 1, w - len(right) - 1, right, A_BAR)
+        return s.render()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="DOS defrag lookalike progress bar.")
+    ap.add_argument("seconds", type=float, help="how long to run, in seconds")
+    ap.add_argument("-m", "--message", help="custom text for the bottom status line")
+    ap.add_argument("-s", "--seed", type=int, default=None, help="random seed for the disk map")
+    ap.add_argument("--fps", type=float, default=20.0, help="frames per second (default 20)")
+    args = ap.parse_args()
+    if args.seconds < 0:
+        ap.error("seconds must be >= 0")
+
+    try:
+        tty = open("/dev/tty", "r+", encoding="utf-8", buffering=1)
+    except OSError:
+        tty = sys.stdout
+    fd = tty.fileno()
+    old_attrs = None
+    if os.isatty(fd):
+        old_attrs = termios.tcgetattr(fd)
+        new = termios.tcgetattr(fd)
+        new[3] &= ~(termios.ECHO | termios.ICANON)
+        termios.tcsetattr(fd, termios.TCSANOW, new)
+
+    seed = args.seed if args.seed is not None else random.randrange(1 << 30)
+    app = Defrag(seed)
+    tty.write(f"{CSI}?1049h{CSI}?25l{CSI}?7l{A_BG}{CSI}2J")
+    start = time.monotonic()
+    rc = 0
+    try:
+        while True:
+            elapsed = time.monotonic() - start
+            p = 1.0 if args.seconds == 0 else min(1.0, elapsed / args.seconds)
+            try:
+                w, h = os.get_terminal_size(fd)
+            except OSError:
+                w, h = 80, 25
+            tty.write(app.draw(w, h, p, elapsed, args.message))
+            tty.flush()
+            if p >= 1:
+                time.sleep(0.3)  # let the final frame be seen
+                break
+            time.sleep(min(1 / args.fps, max(0.0, args.seconds - elapsed)) or 0.001)
+    except KeyboardInterrupt:
+        rc = 130
+    finally:
+        tty.write(f"{CSI}0m{CSI}2J{CSI}?7h{CSI}?25h{CSI}?1049l")
+        tty.flush()
+        if old_attrs is not None:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
