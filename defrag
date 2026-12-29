@@ -1,13 +1,22 @@
 #!/usr/bin/env python3
 """defrag - a retro DOS-defrag lookalike that works as a timed progress bar.
 
-Usage:  defrag SECONDS [-m MESSAGE] [-s SEED]
+Usage:  defrag SECONDS [-m MESSAGE] [-s SEED] [--mute] [--volume V]
+
+Hard-disk noises (spindle hum, seek chatter, head clunks) are synthesised
+on the fly, in sync with the Reading/Writing animation, and piped to
+pw-play / aplay / ffplay -- whichever is found first.
 """
 import argparse
+import array
+import math
 import os
 import random
+import shutil
+import subprocess
 import sys
 import termios
+import threading
 import time
 
 CSI = "\x1b["
@@ -217,12 +226,260 @@ class Defrag:
         return s.render()
 
 
+# ---------------------------------------------------------------- sound ---
+SR = 44100          # sample rate
+CHUNK = 512         # ~11.6 ms per audio block
+LEAD = 0.04         # seconds of audio generated ahead of the wall clock
+
+
+def _resonate(exc, modes, n):
+    """Run excitation through a bank of damped resonators; each mode normalised."""
+    out = [0.0] * n
+    for freq, decay, gain in modes:
+        r = math.exp(-1.0 / (decay * SR))
+        a1, a2 = 2 * r * math.cos(2 * math.pi * freq / SR), r * r
+        y1 = y2 = 0.0
+        buf = [0.0] * n
+        for i in range(n):
+            y = a1 * y1 - a2 * y2 + (exc[i] if i < len(exc) else 0.0)
+            y2, y1 = y1, y
+            buf[i] = y
+        pk = max(abs(v) for v in buf) or 1.0
+        for i in range(n):
+            out[i] += buf[i] * gain / pk
+    return out
+
+
+def _hp(x, fc):
+    """One-pole high-pass: strips the low 'pitch' that makes clicks sound tonal."""
+    a = 1.0 / (1.0 + 2 * math.pi * fc / SR)
+    out, px, py = [], 0.0, 0.0
+    for v in x:
+        py = a * (py + v - px)
+        px = v
+        out.append(py)
+    return out
+
+
+def _norm(x, peak=1.0):
+    m = max(abs(v) for v in x) or 1.0
+    return [v * peak / m for v in x]
+
+
+def _mix(n, *parts):
+    out = [0.0] * n
+    for off, sig, g in parts:
+        for i, v in enumerate(sig):
+            if 0 <= off + i < n:
+                out[off + i] += v * g
+    return out
+
+
+def _noise_burst(rng, ms, shape=5.0):
+    n = max(2, int(ms * SR / 1000))
+    return [(rng.random() * 2 - 1) * math.exp(-shape * i / n) for i in range(n)]
+
+
+def _click(rng, bright=1.0, body=0.25, ms=0.8):
+    """Dry broadband tick: HP noise burst + a few very short high modes + tiny case knock."""
+    n = int(0.022 * SR)
+    exc = _noise_burst(rng, ms)
+    raw = _norm(_hp(exc, 1500))
+    hi = _norm(_resonate(exc, [(rng.uniform(1800, 9000), rng.uniform(0.0004, 0.0018),
+                                rng.uniform(0.3, 1.0)) for _ in range(6)], n))
+    lo = _norm(_resonate(exc[:max(2, len(exc) // 3)],
+                         [(rng.uniform(240, 420), rng.uniform(0.002, 0.004), 1.0)], n))
+    return _norm(_mix(n, (0, raw, 0.9), (0, hi, 0.7 * bright), (0, lo, body)))
+
+
+def _tick(rng, write=False):
+    """Track-to-track step: often a 'tk-tk' double click, sometimes a short scratch."""
+    n = int(0.03 * SR)
+    parts = [(0, _click(rng, 0.8 if write else 1.0, 0.35 if write else 0.2), 1.0)]
+    if rng.random() < 0.55:
+        parts.append((int(rng.uniform(0.0012, 0.004) * SR), _click(rng, 0.9, 0.15, 0.5),
+                      rng.uniform(0.35, 0.7)))
+    if rng.random() < 0.3:
+        m = int(rng.uniform(0.002, 0.005) * SR)
+        scr = _hp([(rng.random() * 2 - 1) * math.sin(math.pi * i / m) for i in range(m)], 2500)
+        parts.append((int(0.0008 * SR), _norm(scr), 0.25))
+    return _norm(_mix(n, *parts))
+
+
+def _seek(rng, d):
+    """Long seek: launch click, gritty voice-coil 'zzt' while travelling, land + settle."""
+    t = int((0.0015 + 0.016 * math.sqrt(d)) * SR)
+    n = t + int(0.035 * SR)
+    # voice-coil grit: jittery pulse train (rough, never a steady pitch) through high modes
+    exc, k = [0.0] * t, 0
+    f0 = rng.uniform(500, 1100)
+    while k < t:
+        exc[k] = (rng.random() * 2 - 1) * math.sin(math.pi * k / t)
+        k += max(1, int(SR / f0 * rng.uniform(0.5, 1.6)))
+    hiss = [(rng.random() * 2 - 1) * 0.35 * math.sin(math.pi * i / t) ** 0.5 for i in range(t)]
+    grit = _resonate(exc, [(rng.uniform(2500, 6500), 0.0006, 1.0),
+                           (rng.uniform(1200, 2200), 0.0010, 0.5)], t)
+    zzt = _norm(_hp([g + h for g, h in zip(grit, hiss)], 1200))
+    parts = [(0, _click(rng, 1.0, 0.5, 1.0), 0.8),
+             (0, zzt, 0.18 + 0.25 * d),
+             (t, _click(rng, 0.9, 0.9, 1.2), 1.0)]
+    for _ in range(rng.randint(1, 3)):                       # settle chatter
+        parts.append((t + int(rng.uniform(0.002, 0.010) * SR), _click(rng, 1.0, 0.1, 0.4),
+                      rng.uniform(0.12, 0.3)))
+    return _norm(_mix(n, *parts))
+
+
+SEEK_LEVELS = 8
+SEEK_VARIANTS = 4
+
+
+class DiskSound:
+    """Synthesises IDE-drive noises and streams them to an audio player."""
+
+    PLAYERS = [
+        ["pw-play", "--raw", "--rate", str(SR), "--channels", "1", "--format", "s16",
+         "--latency", "30ms", "-"],
+        ["aplay", "-q", "-t", "raw", "-f", "S16_LE", "-r", str(SR), "-c", "1",
+         "--buffer-time=60000", "-"],
+        ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", "-fflags", "nobuffer",
+         "-f", "s16le", "-ar", str(SR), "-ac", "1", "-i", "-"],
+    ]
+
+    def __init__(self, app, seconds, volume):
+        self.app, self.seconds, self.volume = app, seconds, volume
+        self.proc = None
+        self.stop = threading.Event()
+        for cmd in self.PLAYERS:
+            if shutil.which(cmd[0]):
+                try:
+                    self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                                 stdout=subprocess.DEVNULL,
+                                                 stderr=subprocess.DEVNULL)
+                    break
+                except OSError:
+                    continue
+        if not self.proc:
+            return
+        rng = random.Random(1998)
+        self.ticks = [_tick(rng) for _ in range(32)]
+        self.wticks = [_tick(rng, write=True) for _ in range(32)]
+        self.seeks = [[_seek(rng, lvl / (SEEK_LEVELS - 1)) for _ in range(SEEK_VARIANTS)]
+                      for lvl in range(SEEK_LEVELS)]
+        # spindle: 5400 rpm = 90 Hz; low motor hum, bearing whine, and air rush that
+        # swirls once per revolution.  2 s seamless loop (integer number of cycles).
+        n, lp, hp_x, hp_y = 2 * SR, 0.0, 0.0, 0.0
+        self.hum = []
+        for i in range(n):
+            t = i / SR
+            w = rng.random() * 2 - 1
+            lp += 0.25 * (w - lp)                     # soft air noise
+            hp_y = 0.97 * (hp_y + w - hp_x)           # hiss
+            hp_x = w
+            swirl = 1.0 + 0.35 * math.sin(2 * math.pi * 90 * t)
+            self.hum.append(0.018 * math.sin(2 * math.pi * 90 * t)
+                            + 0.010 * math.sin(2 * math.pi * 180 * t + 0.7)
+                            + 0.004 * math.sin(2 * math.pi * 360 * t + 1.3)
+                            + 0.0025 * math.sin(2 * math.pi * 4320 * t)
+                            + 0.0015 * math.sin(2 * math.pi * 7200 * t)
+                            + swirl * (0.030 * lp + 0.010 * hp_y))
+        self.rng = rng
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self, t0):
+        if self.proc:
+            self.t0 = t0
+            self.thread.start()
+
+    def close(self):
+        if not self.proc:
+            return
+        self.stop.set()
+        if self.thread.is_alive():
+            self.thread.join(0.5)
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.proc.wait(0.5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+
+    def _state(self, elapsed):
+        """(op index, 'r'/'w'/None, head target 0..1) at the given time."""
+        ops, cells = getattr(self.app, "ops", None), getattr(self.app, "cells", None)
+        if not ops:
+            return None
+        p = 1.0 if self.seconds == 0 else min(1.0, elapsed / self.seconds)
+        k = p * len(ops)
+        done = int(k)
+        if done >= len(ops):
+            return (done, None, 0.0)
+        src, dst = ops[done]
+        rw = "r" if k - done < 0.5 else "w"
+        return (done, rw, (src if rw == "r" else dst) / len(cells))
+
+    def _run(self):
+        rng, voices = self.rng, []
+        pos, hpos, head, last, next_tick, last_seek = 0, 0, 0.0, None, 0, -SR
+        out = self.proc.stdin
+        while not self.stop.is_set():
+            ahead = pos / SR - (time.monotonic() - self.t0)
+            if ahead > LEAD:
+                time.sleep(ahead - LEAD)
+                continue
+            st = None if self.app.size is None else self._state(pos / SR)
+            if st and st[1] and (last is None or st[:2] != last[:2]):
+                d = abs(st[2] - head)
+                head = st[2]
+                voices.append([rng.choice(self.seeks[min(SEEK_LEVELS - 1, int(d * SEEK_LEVELS * 1.6))]),
+                               0, 0.30 + 0.40 * min(1.0, d * 2)])
+                last_seek = pos
+            last = st
+            if st and st[1]:
+                rate, bank, gain = (60, self.ticks, 0.22) if st[1] == "r" else (40, self.wticks, 0.27)
+                while next_tick < pos + CHUNK:
+                    if next_tick >= pos and next_tick - last_seek > 0.012 * SR:
+                        voices.append([rng.choice(bank), pos - next_tick,
+                                       gain * rng.uniform(0.5, 1.2)])
+                    next_tick = max(next_tick, pos) + int(SR * max(0.005, rng.expovariate(rate)))
+            else:
+                next_tick = pos + CHUNK
+            buf = self.hum[hpos:hpos + CHUNK]
+            hpos = (hpos + CHUNK) % len(self.hum)
+            if len(buf) < CHUNK:
+                buf += self.hum[:CHUNK - len(buf)]
+            alive = []
+            for v in voices:
+                snd, vp, g = v
+                i0 = max(0, -vp)
+                for i in range(i0, CHUNK):
+                    j = vp + i
+                    if j >= len(snd):
+                        break
+                    buf[i] += snd[j] * g
+                v[1] += CHUNK
+                if v[1] < len(snd):
+                    alive.append(v)
+            voices = alive
+            vol = self.volume * 32000
+            pcm = array.array("h", (int(math.tanh(s) * vol) for s in buf))
+            try:
+                out.write(pcm.tobytes())
+                out.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                return
+            pos += CHUNK
+
+
 def main():
     ap = argparse.ArgumentParser(description="DOS defrag lookalike progress bar.")
     ap.add_argument("seconds", type=float, help="how long to run, in seconds")
     ap.add_argument("-m", "--message", help="custom text for the bottom status line")
     ap.add_argument("-s", "--seed", type=int, default=None, help="random seed for the disk map")
     ap.add_argument("--fps", type=float, default=20.0, help="frames per second (default 20)")
+    ap.add_argument("--mute", action="store_true", help="no hard-disk noises")
+    ap.add_argument("--volume", type=float, default=0.6, help="sound volume 0..1 (default 0.6)")
     args = ap.parse_args()
     if args.seconds < 0:
         ap.error("seconds must be >= 0")
@@ -241,8 +498,11 @@ def main():
 
     seed = args.seed if args.seed is not None else random.randrange(1 << 30)
     app = Defrag(seed)
+    sound = None if args.mute else DiskSound(app, args.seconds, max(0.0, min(1.0, args.volume)))
     tty.write(f"{CSI}?1049h{CSI}?25l{CSI}?7l{A_BG}{CSI}2J")
     start = time.monotonic()
+    if sound:
+        sound.start(start)
     rc = 0
     try:
         while True:
@@ -261,6 +521,8 @@ def main():
     except KeyboardInterrupt:
         rc = 130
     finally:
+        if sound:
+            sound.close()
         tty.write(f"{CSI}0m{CSI}2J{CSI}?7h{CSI}?25h{CSI}?1049l")
         tty.flush()
         if old_attrs is not None:
