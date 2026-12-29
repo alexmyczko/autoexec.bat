@@ -1,0 +1,9 @@
+git clone https://github.com/zpqrtbnk/xrick.git
+cd xrick
+make -C xrick
+# d/install 
+#build/wsl/xrick usr/bin
+# d/clean
+#clean build/wsl/xrick
+# add xrick.desktop xrick2.desktop
+# convert xrick/icons/xrickST.ico xrick.png
